@@ -2243,6 +2243,98 @@ mod suite {
             s0[1].0 + s0[1].1 <= s1[0].0,
             vm::CLASSIC_SCS_UMA_BASE >= 2,
             vm::CLASSIC_SCS_UMA_BASE + vm::CLASSIC_SCS_UNITS as u32 <= 32,
+            vm::CLASSIC_SCS_UNITS >= chip::CLASSIC_VM_COMPUTE_PIPES,
+        );
+    }
+
+    #[test]
+    fn test_classic_compute_slot_finalize_and_its_fw_isolation() {
+        use core::sync::atomic::Ordering;
+        use kernel::sync::Arc;
+
+        /* Per-work-slot ITS pairs live inside fw_scratch, disjoint from qstate and each other. */
+        checks!(
+            fw::CL_QSTATE_OFF + 0x80 <= fw::CL_ITS_OFF,
+            fw::CL_ITS_STRIDE >= 16,
+            fw::CL_ITS_STRIDE % 64 == 0,
+            fw::CL_ITS_OFF + fw::CL_WORK_SLOTS * fw::CL_ITS_STRIDE <= fw::CL_PIPE_SCRATCH_BYTES,
+        );
+        for s in 0..fw::CL_WORK_SLOTS {
+            let off = fw::CL_ITS_OFF + s * fw::CL_ITS_STRIDE;
+            checks!(
+                off >= fw::CL_QSTATE_OFF + 0x80,
+                off + 16 <= fw::CL_PIPE_SCRATCH_BYTES,
+            );
+            if s + 1 < fw::CL_WORK_SLOTS {
+                let next = fw::CL_ITS_OFF + (s + 1) * fw::CL_ITS_STRIDE;
+                assert!(off + 16 <= next);
+            }
+        }
+
+        /* Slot busy truth table: same-pipe FIFO is free; cross-pipe needs stamp + FINALIZE. */
+        eqs!(
+            vm::classic_compute_slot_busy(0, 10, false, false) => false,
+            vm::classic_compute_slot_busy(10, 10, false, false) => false,
+            vm::classic_compute_slot_busy(10, 10, true, false) => false,
+            vm::classic_compute_slot_busy(10, 14, false, false) => true,
+            vm::classic_compute_slot_busy(10, 14, false, true) => true,
+            vm::classic_compute_slot_busy(10, 14, true, false) => true,
+            vm::classic_compute_slot_busy(10, 14, true, true) => false,
+        );
+
+        /* 3-pipe handover on 2 slots (base scratch and SCS units):
+         * pipe 10 on slot 0 (unsignaled), pipe 12 on slot 1 (user stamp signaled, FINALIZE live).
+         * Same-pipe re-submit stays sticky without colliding into slot 1; pipe 14 must wait
+         * until pipe 12 reaches FINALIZE quiescence before claiming slot 1.
+         */
+        let eval = |owners: [(u64, bool, bool); 2], pipe: u64| {
+            [
+                (
+                    owners[0].0,
+                    vm::classic_compute_slot_busy(owners[0].0, pipe, owners[0].1, owners[0].2),
+                ),
+                (
+                    owners[1].0,
+                    vm::classic_compute_slot_busy(owners[1].0, pipe, owners[1].1, owners[1].2),
+                ),
+            ]
+        };
+        let both_active = [(10, false, false), (12, true, false)];
+        eqs!(
+            vm::pick_classic_compute_scratch(&eval(both_active, 10), 10) => Some(0),
+            vm::pick_classic_compute_scratch(&eval(both_active, 12), 12) => Some(1),
+            vm::pick_classic_compute_scratch(&eval(both_active, 14), 14) => None,
+        );
+        let slot1_quiescent = [(10, false, false), (12, true, true)];
+        eqs!(
+            vm::pick_classic_compute_scratch(&eval(slot1_quiescent, 14), 14) => Some(1),
+        );
+        let handed_over = [(10, false, false), (14, false, false)];
+        eqs!(
+            vm::pick_classic_compute_scratch(&eval(handed_over, 12), 12) => None,
+            vm::pick_classic_compute_scratch(&eval(handed_over, 14), 14) => Some(1),
+        );
+
+        /* Producer table lookup gates qstate inspection on matching (event_id, fence_ctx, rgen). */
+        let mut table: [Option<Arc<fw::ClassicPipePin>>; 0x22] = [const { None }; 0x22];
+        let pin = ok!(fw::ClassicPipePin::new_compute(0x15, 0x70_0001_0000, 0xdead_0100));
+        pin.fence_ctx.store(12, Ordering::Relaxed);
+        pin.rgen.store(7, Ordering::Release);
+        pin.vm_id.store(3, Ordering::Release);
+        table[0x15] = Some(Arc::clone(&pin));
+        eqs!(
+            fw::classic_producer_qstate_cpu_in(&table, 0x15, 12, 7) => Some(0xdead_0100),
+            fw::classic_producer_qstate_cpu_in(&table, 0x15, 0, 7) => None,
+            fw::classic_producer_qstate_cpu_in(&table, 0x15, 14, 7) => None,
+            fw::classic_producer_qstate_cpu_in(&table, 0x15, 12, 8) => None,
+            fw::classic_producer_qstate_cpu_in(&table, 0x16, 12, 7) => None,
+            fw::classic_producer_qstate_cpu_in(&table, 0x99, 12, 7) => None,
+        );
+        fw::clear_classic_producer_vm(&table, &pin);
+        eqs!(
+            pin.vm_id.load(Ordering::Acquire) => 0,
+            pin.fence_ctx.load(Ordering::Acquire) => 0,
+            fw::classic_producer_qstate_cpu_in(&table, 0x15, 12, 7) => None,
         );
     }
 
