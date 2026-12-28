@@ -326,6 +326,8 @@ pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
+    pub fn from_nanos(ns: i64) -> Self {{ Self(ns / 1000) }}
+    pub fn as_nanos(self) -> i64 {{ self.0 * 1000 }}
 }}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -812,6 +814,7 @@ mod gpu {{
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
         pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn tick_sequence(&self) -> Result<u32> {{ Ok(10) }}
         pub fn set_perf_ceiling(&self, state: u32) -> Result {{
             self.ceiling.store(state, Ordering::SeqCst);
             self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
@@ -1137,7 +1140,11 @@ impl DelayedWork {{
 {pmgr_hooks}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
+    pub const USAGE_IDLE_NS: i64 = 100_000_000;
+    {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
+    {extract_item(abi, 'impl TickWatch')}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1145,6 +1152,7 @@ mod g14_v27_2_abi {{
         FailAll,
         Recover,
     }}
+    pub fn compute_recheck_ns(elapsed: i64) -> i64 {{ elapsed }}
     pub fn command_timeout_action(phase: u32) -> TimeoutAction {{
         if phase == 1 {{ TimeoutAction::Recover }} else {{ TimeoutAction::FailAll }}
     }}
@@ -1231,7 +1239,14 @@ struct Pending {{
     entered: u64,
 }}
 
+struct Recheck;
+impl Recheck {{
+    fn arm(&mut self, _: Delta) {{}}
+    fn disarm(&mut self) {{}}
+}}
+
 struct State {{
+    recheck: Option<Recheck>,
     peer: Peer,
     root: RootV27_2,
     pool: CommandPool,
@@ -1272,6 +1287,8 @@ struct State {{
     hardware_unreachable: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
+    last_work: Option<Instant<Monotonic>>,
+    tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
 }}
@@ -1325,6 +1342,7 @@ impl Runtime {{
                 waiting_control: None,
                 waiting_bind: None,
                 waiting_ring: None,
+                recheck: Some(Recheck),
                 published: 0,
                 late: 0,
                 busy: 0,
@@ -1352,6 +1370,8 @@ impl Runtime {{
                 hardware_unreachable: false,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
+                last_work: None,
+                tick: Default::default(),
                 clpc: None,
                 perf_ceiling: 8,
             }})),
